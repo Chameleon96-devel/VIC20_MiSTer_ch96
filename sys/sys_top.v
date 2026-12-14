@@ -20,7 +20,7 @@
 //============================================================================
 
 `ifdef VIC20_CH96
-`include "ch96/memory.vh"
+	`include "sys/memory.vh"
 `endif
 
 module sys_top
@@ -38,6 +38,7 @@ module sys_top
 `endif
 
 	//////////// HDMI //////////
+
 	inout         HDMI_I2C_SDA,
 
 	output        HDMI_MCLK,
@@ -65,6 +66,25 @@ module sys_top
 	output  [1:0] SDRAM_BA,
 	output        SDRAM_CLK,
 	output        SDRAM_CKE,
+
+`ifdef PSRAM_CHAMELEON96
+	//////////// PSRAM ///////////
+	output        PSRAM_SCLK,
+	output        PSRAM_CE_N,
+	output  [3:0] PSRAM_SIO_OUT,
+	output  [3:0] PSRAM_SIO_OE,
+	input   [3:0] PSRAM_SIO_IN,
+
+	output        PSRAM2_SCLK,
+	output        PSRAM2_CE_N,
+	output  [3:0] PSRAM2_SIO_OUT,
+	output  [3:0] PSRAM2_SIO_OE,
+	input   [3:0] PSRAM2_SIO_IN,
+`endif
+
+`ifdef PWM_CHAMELEON96
+    output FAN_PWM,
+`endif
 
 `ifdef MISTER_DUAL_SDRAM
 	////////// SDR #2 //////////
@@ -138,7 +158,7 @@ module sys_top
 wire SD_CS, SD_CLK, SD_MOSI;
 
 `ifndef MISTER_DUAL_SDRAM
-	`ifdef VIC20_CH96
+`ifdef VIC20_CH96
 	wire sd_miso = 1'b1;
 `else
 	wire sd_miso = SW[3] | SDIO_DAT[0];
@@ -171,14 +191,20 @@ wire led_d =  led_disk[1]  ? ~led_disk[0]  : ~(led_disk[0] | gp_out[29]);
 wire led_u = ~led_user;
 wire led_locked;
 
-`ifndef MISTER_DUAL_SDRAM
-	assign LED_POWER = (SW[3] | led_p) ? 1'bZ : 1'b0;
-	assign LED_HDD   = (SW[3] | led_d) ? 1'bZ : 1'b0;
-	assign LED_USER  = (SW[3] | led_u) ? 1'bZ : 1'b0;
-`endif
+//`ifndef MISTER_DUAL_SDRAM
+//	assign LED_POWER = (SW[3] | led_p) ? 1'bZ : 1'b0;
+//	assign LED_HDD   = (SW[3] | led_d) ? 1'bZ : 1'b0;
+//	assign LED_USER  = (SW[3] | led_u) ? 1'bZ : 1'b0;
+//`endif
 
+`ifdef MISTER_CHAMELEON96
+// Bits 1/3 carry the two RF LEDs (yellow=video-active, blue=always-on) as
+// active-high like the other bits, so UIO_LEDS can still override them.
+assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0, led_locked, 1'b0, ~led_p, 1'b1, ~led_d, HDMI_TX_DE, ~led_u});
+`else
 //LEDs on main board
 assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0,led_locked,1'b0, ~led_p, 1'b0, ~led_d, 1'b0, ~led_u});
+`endif
 
 wire btn_r, btn_o, btn_u;
 `ifdef MISTER_DUAL_SDRAM
@@ -190,8 +216,11 @@ wire btn_r, btn_o, btn_u;
 wire [2:0] mcp_btn;
 wire       mcp_sdcd;
 `ifdef VIC20_CH96
-assign mcp_btn = 0;
-assign mcp_sdcd = 1;
+assign mcp_btn  = 3'b000;
+assign mcp_sdcd = 1'b1;
+assign mcp_en   = 1'b0;
+assign mcp_mode = 1'b0;
+
 assign IO_SCL = 1'b1;
 `else
 mcp23009 mcp23009
@@ -246,7 +275,7 @@ wire        io_ss1 = gp_outr[19];
 wire        io_ss2 = gp_outr[20];
 
 `ifndef MISTER_DEBUG_NOHDMI
-wire io_osd_hdmi = io_ss1 & ~io_ss0;
+wire        io_osd_hdmi = io_ss1 & ~io_ss0;
 `endif
 
 wire io_fpga     = ~io_ss1 & io_ss0;
@@ -262,6 +291,59 @@ always @(posedge clk_sys) begin
 		io_ack <= rack;
 	end
 end
+
+`ifdef PWM_CHAMELEON96
+// HPS fan PWM control: UIO_SET_FANPWM (0x47) is followed by one 16-bit word:
+// [15:8] = frequency in Hz, [7:0] = duty percent. hps_io.sv ignores the
+// unknown command, so this decoder can live entirely in sys_top.
+localparam [15:0] UIO_SET_FANPWM = 16'h0047;
+
+reg [7:0] fan_freq_sys = 8'd50;
+reg [7:0] fan_duty_sys = 8'd50;
+reg [3:0] uio_word_cnt = 4'd0;
+reg       fan_pwm_cmd  = 1'b0;
+
+always @(posedge clk_sys) begin
+	if(~io_uio) begin
+		uio_word_cnt <= 4'd0;
+		fan_pwm_cmd  <= 1'b0;
+	end
+	else if(io_strobe) begin
+		if(uio_word_cnt == 4'd0) begin
+			fan_pwm_cmd  <= (io_din == UIO_SET_FANPWM);
+			uio_word_cnt <= 4'd1;
+		end
+		else begin
+			if((uio_word_cnt == 4'd1) && fan_pwm_cmd) begin
+				fan_freq_sys <= io_din[15:8];
+				fan_duty_sys <= io_din[7:0];
+			end
+			fan_pwm_cmd <= 1'b0;
+			if(~&uio_word_cnt) uio_word_cnt <= uio_word_cnt + 1'd1;
+		end
+	end
+end
+
+wire [7:0] fan_freq_req = (fan_freq_sys < 8'd10)  ? 8'd10  :
+                          (fan_freq_sys > 8'd100) ? 8'd100 : fan_freq_sys;
+wire [7:0] fan_duty_req = (fan_duty_sys < 8'd10)  ? 8'd10  :
+                          (fan_duty_sys > 8'd90)  ? 8'd90  : fan_duty_sys;
+
+reg [7:0] fan_freq_sync1 = 8'd50;
+reg [7:0] fan_freq_sync2 = 8'd50;
+reg [7:0] fan_duty_sync1 = 8'd50;
+reg [7:0] fan_duty_sync2 = 8'd50;
+
+always @(posedge FPGA_CLK2_50) begin
+	fan_freq_sync1 <= fan_freq_req;
+	fan_freq_sync2 <= fan_freq_sync1;
+	fan_duty_sync1 <= fan_duty_req;
+	fan_duty_sync2 <= fan_duty_sync1;
+end
+
+wire [7:0] fan_freq = fan_freq_sync2;
+wire [7:0] fan_duty = fan_duty_sync2;
+`endif
 
 reg [31:0] gp_outr;
 always @(posedge clk_sys) begin
@@ -566,6 +648,71 @@ always @(posedge FPGA_CLK2_50) begin
 	resetd2 <= resetd;
 end
 
+`ifdef PWM_CHAMELEON96
+///////////////////////////  FAN PWM  ///////////////////////////////////
+
+// 50 MHz / 50 = 1 MHz tick. Supported periods are whole microseconds for
+// 10..100 Hz in 10 Hz steps; 30/60/70/90 Hz are integer-rounded.
+// The frequency/duty decode and duty-count multiply are pipelined so the
+// configuration path does not become a wide combinational path into pwm_reg.
+reg pwm_reg = 1'b0;
+reg [5:0] pwm_tick_div = 6'd0;
+reg [16:0] pwm_count = 17'd0;
+
+reg [16:0] pwm_period = 17'd20000;
+reg [16:0] pwm_tenth  = 17'd2000;
+reg [3:0]  pwm_duty_steps = 4'd5;
+reg [16:0] pwm_duty_count = 17'd10000;
+
+always @(posedge FPGA_CLK2_50) begin
+	case(fan_freq)
+		8'd10:  begin pwm_period <= 17'd100000; pwm_tenth <= 17'd10000; end
+		8'd20:  begin pwm_period <= 17'd50000;  pwm_tenth <= 17'd5000;  end
+		8'd30:  begin pwm_period <= 17'd33333;  pwm_tenth <= 17'd3333;  end
+		8'd40:  begin pwm_period <= 17'd25000;  pwm_tenth <= 17'd2500;  end
+		8'd50:  begin pwm_period <= 17'd20000;  pwm_tenth <= 17'd2000;  end
+		8'd60:  begin pwm_period <= 17'd16667;  pwm_tenth <= 17'd1666;  end
+		8'd70:  begin pwm_period <= 17'd14286;  pwm_tenth <= 17'd1428;  end
+		8'd80:  begin pwm_period <= 17'd12500;  pwm_tenth <= 17'd1250;  end
+		8'd90:  begin pwm_period <= 17'd11111;  pwm_tenth <= 17'd1111;  end
+		8'd100: begin pwm_period <= 17'd10000;  pwm_tenth <= 17'd1000;  end
+		default: begin pwm_period <= 17'd20000;  pwm_tenth <= 17'd2000;  end
+	endcase
+
+	// fan_duty is configured in 10% steps (10..90); avoid a runtime divider.
+	case(fan_duty)
+		8'd10:  pwm_duty_steps <= 4'd1;
+		8'd20:  pwm_duty_steps <= 4'd2;
+		8'd30:  pwm_duty_steps <= 4'd3;
+		8'd40:  pwm_duty_steps <= 4'd4;
+		8'd50:  pwm_duty_steps <= 4'd5;
+		8'd60:  pwm_duty_steps <= 4'd6;
+		8'd70:  pwm_duty_steps <= 4'd7;
+		8'd80:  pwm_duty_steps <= 4'd8;
+		8'd90:  pwm_duty_steps <= 4'd9;
+		default: pwm_duty_steps <= 4'd5;
+	endcase
+
+	pwm_duty_count <= pwm_tenth * pwm_duty_steps;
+end
+
+wire pwm_tick = (pwm_tick_div == 6'd49);
+
+always @(posedge FPGA_CLK2_50) begin
+	if(pwm_tick) begin
+		pwm_tick_div <= 6'd0;
+		if(pwm_count >= pwm_period) pwm_count <= 17'd0;
+		else pwm_count <= pwm_count + 1'd1;
+		pwm_reg <= (pwm_count < pwm_duty_count);
+	end
+	else begin
+		pwm_tick_div <= pwm_tick_div + 1'd1;
+	end
+end
+
+assign FAN_PWM = pwm_reg;
+`endif
+
 ////////////////////  SYSTEM MEMORY & SCALER  /////////////////////////
 
 wire reset;
@@ -656,11 +803,13 @@ ddr_svc ddr_svc
 	.ch0_req(1'b0),
 	.ch0_ready(),
 `else
+`ifndef MISTER_DISABLE_ALSA
 	.ch0_addr(alsa_address),
 	.ch0_burst(1),
 	.ch0_data(alsa_readdata),
 	.ch0_req(alsa_req),
 	.ch0_ready(alsa_ready),
+`endif
 `endif
 
 	.ch1_addr(pal_addr),
@@ -1176,7 +1325,11 @@ shadowmask HDMI_shadowmask
 wire [23:0] hdmi_data_osd;
 wire        hdmi_de_osd, hdmi_vs_osd, hdmi_hs_osd;
 
-osd hdmi_osd
+osd
+`ifdef MISTER_CHAMELEON96
+    #(.OSD_COLOR(1))
+`endif
+    hdmi_osd
 (
 	.clk_sys(clk_sys),
 
@@ -1298,11 +1451,18 @@ always @(posedge hdmi_tx_clk) begin
 	hdmi_dv_hs   <= dv_hs;
 	hdmi_dv_vs   <= dv_vs;
 	hdmi_dv_de   <= dv_de;
-	
+
+`ifndef MISTER_DEBUG_NOHDMI
 	hs <= (~vga_fb & direct_video) ? hdmi_dv_hs   : (direct_video & csync_en) ? hdmi_cs_osd : hdmi_hs_osd;
 	vs <= (~vga_fb & direct_video) ? hdmi_dv_vs   : hdmi_vs_osd;
 	de <= (~vga_fb & direct_video) ? hdmi_dv_de   : hdmi_de_osd;
 	d  <= (~vga_fb & direct_video) ? hdmi_dv_data : hdmi_data_osd;
+`else
+	hs <= hdmi_dv_hs;
+	vs <= hdmi_dv_vs;
+	de <= hdmi_dv_de;
+	d  <= hdmi_dv_data;
+`endif
 
 	hdmi_out_hs <= hs;
 	hdmi_out_vs <= vs;
@@ -1475,8 +1635,10 @@ audio_out audio_out
 	.core_l(audio_l),
 	.core_r(audio_r),
 
+`ifndef MISTER_DISABLE_ALSA
 	.alsa_l(alsa_l),
 	.alsa_r(alsa_r),
+`endif
 
 	.i2s_bclk(HDMI_SCLK),
 	.i2s_lrclk(HDMI_LRCLK),
@@ -1597,7 +1759,6 @@ wire [11:0] fb_width;
 wire [11:0] fb_height;
 wire [31:0] fb_base;
 wire [13:0] fb_stride;
-
 
 `ifdef MISTER_FB
 	`ifdef MISTER_FB_PALETTE

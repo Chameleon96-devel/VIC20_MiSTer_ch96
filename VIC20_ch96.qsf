@@ -64,7 +64,6 @@ set_global_assignment -name VERILOG_MACRO "PWM_CHAMELEON96=1"
 set_global_assignment -name VERILOG_MACRO "VIC20_CH96=1"
 
 set_global_assignment -name SDC_FILE VIC20_ch96.sdc
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/ch96_top.sv
 
 source sys/pins_ch96.tcl
 source sys/hps_ch96.tcl
